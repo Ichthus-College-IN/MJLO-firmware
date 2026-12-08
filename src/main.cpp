@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "driver/uart.h"
 
 #include <Wire.h>
@@ -128,6 +129,7 @@ bool poweredOnByButton = false;     // this boot is a power-on hold, replace "UI
 bool powerOffRequested = false;     // by downlink; handled at the top of loop()
 bool gnssRunning = false;
 bool vextIsOn = false;
+bool radioReady = false;            // radio.begin() has run, see prepareDeepSleep()
 uint32_t gnssStartTime = 0;
 uint8_t trackAps[TRACK_MAX_APS * TRACK_AP_SIZE];
 uint8_t trackApCount = 0;
@@ -518,6 +520,43 @@ void readDip() {
                 dip1, dip2, dip3, dipInterval, dipMode, dipGnss, dipWifi);
 }
 
+// The e-ink's lines, held low through deep sleep, see prepareDeepSleep(). The
+// colour display shares them and is unpowered with Vext off: a high line would
+// feed it through its protection diodes. RST low keeps the e-ink in reset, which
+// keeps its image.
+static const uint8_t displayPins[] = { EPD_CS, TFT_CS, TFTEPD_RST, TFTEPD_DC, TFTEPD_SCK, TFTEPD_MOSI };
+
+// Right before esp_deep_sleep_start(); setup() releases the holds. The radio's
+// SPI bus is left floating: the MicroSD module pulls it up.
+void prepareDeepSleep() {
+  // sleep() alone does not wait for BUSY: on a radio that is already asleep its
+  // NSS edge wakes it and the command is lost, leaving it in standby (+1.8 mA)
+  if(radioReady) {
+    radio.standby();
+    radio.sleep();
+  }
+
+  // floating, these switch Vext and the SEN55's boost converter partly on
+  pinMode(V_EXT, OUTPUT);
+  digitalWrite(V_EXT, LOW);
+  gpio_hold_en((gpio_num_t)V_EXT);
+  pinMode(V5_CTRL, OUTPUT);
+  digitalWrite(V5_CTRL, LOW);
+  gpio_hold_en((gpio_num_t)V5_CTRL);
+
+  // digital pads, which only stay held with gpio_deep_sleep_hold_en() as well
+  for(uint8_t pin : displayPins) {
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, LOW);
+    gpio_hold_en((gpio_num_t)pin);
+  }
+  gpio_deep_sleep_hold_en();
+
+  // as a wake source the button becomes an RTC pin, whose own pull-up is off
+  rtc_gpio_pullup_en((gpio_num_t)KEY);
+  rtc_gpio_pulldown_dis((gpio_num_t)KEY);
+}
+
 // Really off: only the button (held for POWER_ON_HOLD_MS, checked in setup())
 // and the daily ping wake the device. The slide switch is not a wake source.
 
@@ -541,6 +580,7 @@ void sleepOff() {
     esp_sleep_enable_timer_wakeup((uint64_t)(nextOffPing - tNow) * 1000000ULL);
   }
 
+  prepareDeepSleep();
   esp_deep_sleep_start();
 }
 
@@ -586,6 +626,7 @@ void turnOff() {
   }
   esp_sleep_enable_ext1_wakeup(wakePins1, wakeLevel1);
 
+  prepareDeepSleep();
   esp_deep_sleep_start();
 }
 
@@ -1622,6 +1663,14 @@ void handleActionButton() {
 }
 
 void setup() {
+  // release the pins held through deep sleep, see prepareDeepSleep()
+  gpio_hold_dis((gpio_num_t)V_EXT);
+  gpio_hold_dis((gpio_num_t)V5_CTRL);
+  gpio_deep_sleep_hold_dis();
+  for(uint8_t pin : displayPins) {
+    gpio_hold_dis((gpio_num_t)pin);
+  }
+
   pinMode(BAT_ADC, INPUT);
   pinMode(BAT_CTRL, INPUT_PULLUP);
   pinMode(POWER, INPUT);
@@ -1761,6 +1810,7 @@ void setup() {
 
   ConfigLoRa_t cfgRadio;
   radio.begin(cfgRadio);                          // initialize SX1262 with default settings
+  radioReady = true;
 
   VextOn();
 
