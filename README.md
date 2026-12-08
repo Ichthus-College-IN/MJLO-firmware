@@ -27,6 +27,17 @@ This will reveal all configuration options and their current values. Updating a 
 ```
 Note that commands and values are case-insensitive, except for values that require case sensitivity such as a WiFi SSID and password. All hexadecimal values are case-insensitive.
 
+## Power consumption
+On the 15-minute interval, with all modules plugged in, a box averages about 7 mA: a 4900 mAh battery lasts about 29 days. Each measurement cycle keeps the box awake for 41 s (5.6 C, 88% of all charge), mostly for the 30 s window in which the microphone and the SEN55 measure. In between it sleeps at 0.86 mA, of which the box itself takes only 56 uA; the rest is the plug-in modules.
+
+Some things to keep in mind when changing the firmware or the hardware:
+- The colour display shares its lines with the e-ink and is unpowered while Vext is off. Any of those lines driven high feeds it, and through Vext the GNSS (about 50 mA). The firmware parks them low (`displayBusPark()`).
+- Pins that switch something on (Vext, the SEN55's boost converter) must be held low through deep sleep, see `prepareDeepSleep()`.
+- The SCD41 is deliberately not powered down between measurements, as that would reset its automatic calibration.
+- The TSL2591 breakout and the LTR390's LED account for most of the sleep current.
+
+See [docs/power.md](docs/power.md) for the measurements, plots and remaining hardware improvements.
+
 ## Documentation
 Until proper documentation is created, the "code is the documentation". During development, an effort was made to add comments at crucial and useful places. This will have to do for now, as there has not yet been sufficient priority to improve this.
 
