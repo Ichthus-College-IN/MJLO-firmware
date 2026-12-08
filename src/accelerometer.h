@@ -14,18 +14,14 @@ LSM6DSRSensor lsm6dsr(&Wire, LSM6DSR_I2C_ADD_H);
 LSM6DSV16XSensor lsm6dsv(&Wire, LSM6DSV16X_I2C_ADD_H);
 bool accelV = false;  // LSM6DSV (true) or LSM6DSR (false), detected at runtime
 
+// 12.5 Hz in low-power mode (~10 uA); Set_X_ODR() alone stays in high-performance mode (~380 uA)
+void accelLowPowerOdr(LSM6DSRSensor &s)    { s.Set_X_ODR_With_Mode(12.5, LSM6DSR_ACC_LOW_POWER_NORMAL_MODE); }
+void accelLowPowerOdr(LSM6DSV16XSensor &s) { s.Set_X_ODR(12.5, LSM6DSV16X_ACC_LOW_POWER_MODE1); }
+
 template <class T> void accelInit(T &s) {
-  // 1270 uA default
   s.Enable_X();
-
-  // 372 uA
-  s.Disable_G();
-
-  // 20 uA
-  s.Set_X_ODR(12.5);
-
-  // 12 uA
-  // s.Disable_X();
+  s.Disable_G();          // the gyroscope is not used
+  accelLowPowerOdr(s);
 }
 
 void accelSetup() {
