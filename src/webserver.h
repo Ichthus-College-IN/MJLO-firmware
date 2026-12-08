@@ -15,6 +15,10 @@ extern IPAddress IP;
 // Set true by ISR (onMotion), cleared and dispatched by main loop
 extern volatile bool webAccelPending;
 
+// Set true by a successful web login (async task), handled by the main loop:
+// a login proves the owner, so it clears the tamper and theft flags
+extern volatile bool webLoginPending;
+
 bool connectWiFi();
 void disconnectWiFi();
 

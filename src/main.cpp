@@ -28,6 +28,7 @@
 #include "webserver.h"
 #include "sercmd.h"
 #include "display.h"
+#include "powerstate.h"
 
 #include <SD.h>
 
@@ -76,12 +77,16 @@ enum DeviceStates {
   SENDRECEIVE,
   SHOW_MEAS,
   SLEEP,
+  TRACK_SCAN,
+  TRACK_GNSS,
+  TRACK_SEND,
   MENU,   // TODO
   NONE
 };
 
 DeviceStates deviceState = JOIN;
 DeviceStates prevDeviceState = deviceState;
+DeviceStates afterTrack = SLEEP;    // where to continue after a tracking uplink
 
 // WiFi and webserver stuff
 bool serverRunning = false;
@@ -105,8 +110,31 @@ bool printGNSS = false;
 
 RTC_DATA_ATTR uint8_t gpsBuf[sizeof(TinyGPSPlus)] = { 0 };
 
+// Power and theft handling (see powerstate.h). Timestamps are system time and
+// are shifted along when GNSS sets the clock, see syncClockFromGPS().
+RTC_DATA_ATTR bool switchWasOn = true;          // slide switch position last seen
+RTC_DATA_ATTR uint32_t quietSince = 0;          // last switch-on or motion, for clearing `tampered`
+RTC_DATA_ATTR uint32_t lastTrackUplink = 0;     // 0 = none yet
+RTC_DATA_ATTR uint32_t nextOffPing = 0;         // 0 = not scheduled
+RTC_DATA_ATTR bool trackEventPending = false;   // switch was turned off, tell the owner
+RTC_DATA_ATTR bool gnssFallbackWanted = false;  // moved without getting a GNSS fix
+RTC_DATA_ATTR bool motionSinceTrack = false;    // while stolen: picks the tracking cadence
+RTC_DATA_ATTR bool positionStale = false;       // moved since the last good fix
+RTC_DATA_ATTR uint8_t gnssFailStreak = 0;       // consecutive GNSS timeouts
+RTC_DATA_ATTR uint8_t gnssSkipCycles = 0;       // GNSS attempts still to skip after a timeout
+
+bool offPing = false;               // awake only for the daily ping while really off
+bool poweredOnByButton = false;     // this boot is a power-on hold, replace "UIT" on the e-ink
+bool powerOffRequested = false;     // by downlink; handled at the top of loop()
+bool gnssRunning = false;
+bool vextIsOn = false;
+uint32_t gnssStartTime = 0;
+uint8_t trackAps[TRACK_MAX_APS * TRACK_AP_SIZE];
+uint8_t trackApCount = 0;
+
 void onKeyPress();
 void onKeyRelease();
+void powerOffNow();
 
 IRAM_ATTR void onKeyPress() {
   buttonPressed = true;
@@ -125,7 +153,8 @@ IRAM_ATTR void onMotion() {
     return;
   }
   isMotion = true;
-  if(!cfg.operation.mobile) {
+  // while stolen, motion only picks the tracking cadence, see sendTrackUplink()
+  if(!cfg.operation.mobile || pwr.stolen) {
     return;
   }
   if(nextUplink < tNow) {
@@ -196,6 +225,38 @@ float convertRH(float RH1, float T1, float T2) {
   return(RH2);
 }
 
+// A position is only worth sending if the receiver has one and the device has
+// not moved since; a timed-out GNSS attempt leaves positionStale set
+bool positionValid() {
+  return gps.location.isValid() && !positionStale;
+}
+
+uint8_t batteryByte() {
+  return max(0, min(255, int((battMillivolts - 2500) / 10)));
+}
+
+// 12 bytes: lat, lng (int32 1e-7 deg, sign bit), alt (0.1 m, sign bit), hdop x10, sats
+size_t appendGnssBlock(uint8_t *buf) {
+  uint32_t rawLat = abs(gps.location.lat()) * 10000000;
+  if (gps.location.lat() < 0)
+    rawLat |= (1ul << 31);
+  uint32_t rawLng = abs(gps.location.lng()) * 10000000;
+  if (gps.location.lng() < 0)
+    rawLng |= (1ul << 31);
+  uint16_t rawAlt = abs(gps.altitude.meters()) * 10;
+  if (gps.altitude.meters() < 0)
+    rawAlt |= (1ul << 15);
+  uint8_t rawHdop = (int)(gps.hdop.hdop() * 10);
+  uint8_t rawSats = gps.satellites.value();
+
+  memcpy(&buf[0], &rawLat, 4);
+  memcpy(&buf[4], &rawLng, 4);
+  memcpy(&buf[8], &rawAlt, 2);
+  memcpy(&buf[10], &rawHdop, 1);
+  memcpy(&buf[11], &rawSats, 1);
+  return 12;
+}
+
 /* Prepares the payload of the frameUp */
 uint8_t prepareTxFrame() {
   uint8_t port = 1;             // default port 1
@@ -204,7 +265,7 @@ uint8_t prepareTxFrame() {
   Serial.printf("Battery: %d mV\n", battMillivolts);
 
   // battery
-  frameUp[0] = max(0, min(255, int((battMillivolts - 2500) / 10)));
+  frameUp[0] = batteryByte();
 
   // SCD41 temperature and recalculated humidity
   uint16_t rawTemp = (uint16_t)max(0, min(32767, int(abs(scd_temp) * 100)));
@@ -255,28 +316,11 @@ uint8_t prepareTxFrame() {
     
     frameUpSize += 4;
   }
-  if(dipGnss) {
+  // without a current fix (GNSS timed out, or skipped after earlier timeouts)
+  // the position is left out and bit 3 of the port stays clear
+  if(dipGnss && positionValid()) {
     port |= BIT(3);
-    
-    uint32_t rawLat = abs(gps.location.lat()) * 10000000;
-    if (gps.location.lat() < 0)
-      rawLat |= (1ul << 31);
-    uint32_t rawLng = abs(gps.location.lng()) * 10000000;
-    if (gps.location.lng() < 0)
-      rawLng |= (1ul << 31);
-    uint16_t rawAlt = abs(gps.altitude.meters()) * 10;
-    if (gps.altitude.meters() < 0)
-      rawAlt |= (1ul << 15);
-    uint8_t rawHdop = (int)(gps.hdop.hdop() * 10);
-    uint8_t rawSats = gps.satellites.value();
-
-    memcpy(&frameUp[frameUpSize+0], &rawLat, 4);
-    memcpy(&frameUp[frameUpSize+4], &rawLng, 4);
-    memcpy(&frameUp[frameUpSize+8], &rawAlt, 2);
-    memcpy(&frameUp[frameUpSize+10], &rawHdop, 1);
-    memcpy(&frameUp[frameUpSize+11], &rawSats, 1);
-
-    frameUpSize += 12;
+    frameUpSize += appendGnssBlock(&frameUp[frameUpSize]);
   }
 
   return port;
@@ -322,6 +366,52 @@ void parseDownlink() {
         String v2 = String((int)dst);
         doSetting(k2, v2);
         Serial.printf("[Downlink] timezone set to %d minutes, dst %d minutes\n", tz, dst);
+      }
+    } break;
+    case TRACK_PORT: {
+      // power and theft control, see TrackCommands in powerstate.h
+      if(frameDownSize < 1) {
+        return;
+      }
+      switch(frameDown[0]) {
+        case TRACK_CMD_CLEAR:
+          Serial.println("[Downlink] Tamper and theft flags cleared");
+          pwr.tampered = false;
+          pwr.stolen = false;
+          pwrSave();
+          break;
+        case TRACK_CMD_STOLEN:
+          Serial.println("[Downlink] Marked stolen");
+          pwr.tampered = true;
+          pwr.stolen = true;
+          pwrSave();
+          trackEventPending = true;   // confirm with a tracking uplink straight away
+          break;
+        case TRACK_CMD_POWER_OFF:
+          Serial.println("[Downlink] Power off requested");
+          powerOffRequested = true;
+          break;
+        case TRACK_CMD_INTERVAL: {
+          if(frameDownSize < 3) {
+            return;
+          }
+          uint16_t minutes = frameDown[1] | (frameDown[2] << 8);
+          if(minutes < 1 || minutes > 1440) {
+            return;
+          }
+          Serial.printf("[Downlink] Tracking interval set to %d minutes\n", minutes);
+          pwr.trackMinutes = minutes;
+          pwrSave();
+        } break;
+        case TRACK_CMD_POWER_ON:
+          if(pwr.off) {
+            Serial.println("[Downlink] Powered back on");
+            pwr.off = false;
+            pwrSave();
+          }
+          break;
+        default:
+          break;
       }
     } break;
     default: {
@@ -379,12 +469,14 @@ void VextOn() {
   // pinMode(V_EXT, INPUT_PULLUP);
   pinMode(V_EXT, OUTPUT);
   digitalWrite(V_EXT, HIGH);
+  vextIsOn = true;
 }
 
 void VextOff() {
   // pinMode(V_EXT, INPUT_PULLDOWN);
   pinMode(V_EXT, OUTPUT);
   digitalWrite(V_EXT, LOW);
+  vextIsOn = false;
 }
 
 void readDip() {
@@ -426,11 +518,45 @@ void readDip() {
                 dip1, dip2, dip3, dipInterval, dipMode, dipGnss, dipWifi);
 }
 
-void turnOff() {
-  memcpy(gpsBuf, &gps, sizeof(TinyGPSPlus));
+// Really off: only the button (held for POWER_ON_HOLD_MS, checked in setup())
+// and the daily ping wake the device. The slide switch is not a wake source.
 
-  // handle Timer source if the device is enabled
-  if(digitalRead(POWER) == HIGH && !powerIsLow) {
+void sleepOff() {
+  memcpy(gpsBuf, &gps, sizeof(TinyGPSPlus));
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+
+  // never arm the button while it is still held (e.g. right after the
+  // power-off hold), or it would wake straight back up
+  pinMode(KEY, INPUT);
+  uint32_t start = millis();
+  while(digitalRead(KEY) == LOW && millis() - start < 10000) {
+    delay(10);
+  }
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)KEY, LOW);
+
+  if(!powerIsLow && battMillivolts >= TRACK_LOW_MV) {
+    if(nextOffPing <= tNow || nextOffPing - tNow > OFF_PING_INTERVAL) {
+      nextOffPing = tNow + OFF_PING_INTERVAL;
+    }
+    esp_sleep_enable_timer_wakeup((uint64_t)(nextOffPing - tNow) * 1000000ULL);
+  }
+
+  esp_deep_sleep_start();
+}
+
+void turnOff() {
+  if(pwr.off) {
+    sleepOff();
+  }
+
+  memcpy(gpsBuf, &gps, sizeof(TinyGPSPlus));
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+
+  // the slide switch no longer decides whether the device runs: it keeps
+  // measuring with the switch off, it is only hidden
+  bool switchOn = digitalRead(POWER) == HIGH;
+
+  if(!powerIsLow) {
     // wake up MEDIUM seconds early to measure; signed maths so that an uplink
     // that is (nearly) due doesn't underflow into a ~136 year sleep
     int64_t timeToSleep = (int64_t)nextUplink - (int64_t)tNow - MEDIUM;
@@ -438,33 +564,24 @@ void turnOff() {
       timeToSleep = 1;
     }
     esp_sleep_enable_timer_wakeup((uint64_t)timeToSleep * 1000000ULL);
-  }
 
-  // handle EXT0 source (accelerometer)
-  gpio_num_t wakePin0;
-  bool wakeLevel0;
-  // listen to accelerometer if powered on and battery charged
-  if(digitalRead(POWER) == HIGH && !powerIsLow) {
-    wakePin0 = (gpio_num_t)ACC_INT;
-    wakeLevel0 = HIGH;
-  // otherwise, use EXT0 to listen for user button
+    // EXT0: accelerometer
+    esp_sleep_enable_ext0_wakeup((gpio_num_t)ACC_INT, HIGH);
   } else {
-    wakePin0 = (gpio_num_t)KEY;
-    wakeLevel0 = LOW;
+    // EXT0: user button only
+    esp_sleep_enable_ext0_wakeup((gpio_num_t)KEY, LOW);
   }
-  esp_sleep_enable_ext0_wakeup(wakePin0, wakeLevel0);
 
-  // handle EXT1 sources (power button and user button)
-  uint64_t wakePins1 = 0x00000000;
+  // EXT1: changes of the slide switch, and the button unless the device is hidden
+  // (all EXT1 pins share one level, so a switch that is off waits for HIGH)
+  uint64_t wakePins1 = 1ULL << POWER;
   esp_sleep_ext1_wakeup_mode_t wakeLevel1;
-  // listen to power-off and button wake-up if powered on
-  if(digitalRead(POWER) == HIGH) {
-    wakePins1 |= (1 << POWER);
-    wakePins1 |= (1 << KEY);
+  if(switchOn) {
+    if(!displaySuppressed) {
+      wakePins1 |= 1ULL << KEY;
+    }
     wakeLevel1 = ESP_EXT1_WAKEUP_ANY_LOW;
-  // listen to just power-on if currently powered off (user button handled previously)
   } else {
-    wakePins1 |= (1 << POWER);
     wakeLevel1 = ESP_EXT1_WAKEUP_ANY_HIGH;
   }
   esp_sleep_enable_ext1_wakeup(wakePins1, wakeLevel1);
@@ -635,6 +752,22 @@ int execCommand(String &command) {
   if (key == "dip") {
     VextOn();
     readDip();
+  } else
+  if (key == "theft") {
+    Serial.printf("Off: %d, tampered: %d, stolen: %d, switch: %s, hidden: %d\n",
+                  pwr.off, pwr.tampered, pwr.stolen, digitalRead(POWER) ? "on" : "off", displaySuppressed);
+    Serial.printf("Tracking every %d min, last tracking uplink %d s ago, quiet for %d s\n",
+                  pwr.trackMinutes, lastTrackUplink ? (int)(tNow - lastTrackUplink) : -1, (int)(tNow - quietSince));
+    Serial.printf("GNSS failures in a row: %d, attempts to skip: %d\n", gnssFailStreak, gnssSkipCycles);
+  } else
+  if (key == "clearflags") {
+    pwr.tampered = false;
+    pwr.stolen = false;
+    pwrSave();
+    Serial.println("Tamper and theft flags cleared");
+  } else
+  if (key == "poweroff") {
+    powerOffNow();
   }
   else {
     return commandError;
@@ -793,7 +926,23 @@ String to_decimal(float value) {
   return decimalString.substring(pos);
 }
 
+// device name, firmware version and battery bar along the bottom of the e-ink
+void drawEinkFooter() {
+  epdDisplay.setTextSize(1);
+  epdDisplay.setCursor(3, 228);
+  epdDisplay.printf("%s", cfg.wl2g4.name.substring(0, 11));
+  epdDisplay.setCursor(78, 228);
+  epdDisplay.printf(MJLO_VERSION);
+
+  int width = map((int)battMillivolts, 2850, 4050, 0, 104);
+  width = max(0, min(104, width));
+  epdDisplay.drawRoundRect(7, 240, 106, 11, 2, GxEPD_BLACK);
+  epdDisplay.fillRect(8, 241, width, 9, GxEPD_BLACK);
+  epdDisplay.fillRect(8 + width, 241, 104 - width, 9, GxEPD_WHITE);
+}
+
 void display_battery() {
+
   epdDisplay.setRotation(0);
   epdDisplay.setTextColor(GxEPD_BLACK, GxEPD_WHITE);
   epdDisplay.setFont(0);
@@ -802,18 +951,40 @@ void display_battery() {
   epdDisplay.firstPage();
   do
   {
-    // draw device name and firmware version
-    epdDisplay.setTextSize(1);
-    epdDisplay.setCursor(3, 228);
-    epdDisplay.printf("%s", cfg.wl2g4.name.substring(0, 11));
-    epdDisplay.setCursor(78, 228);
-    epdDisplay.printf(MJLO_VERSION);
-    
-    int width = map((int)battMillivolts, 2850, 4050, 0, 104);
-    width = max(0, min(104, width));
-    epdDisplay.drawRoundRect(7, 240, 106, 11, 2, GxEPD_BLACK);
-    epdDisplay.fillRect(8, 241, width, 9, GxEPD_BLACK);
-    epdDisplay.fillRect(8 + width, 241, 104 - width, 9, GxEPD_WHITE);
+    drawEinkFooter();
+  }
+  while (epdDisplay.nextPage());
+
+  epdDisplay.hibernate();
+}
+
+// a full-screen word with up to three lines of explanation, centred; used for
+// "UIT" when really off (so staff can tell it apart from a hidden device) and
+// "AAN" after powering on, until the first measurements replace it
+void display_status(const char *word, const char *line1, const char *line2, const char *line3) {
+
+  const int16_t panelWidth = 122;   // the built-in font is 6 px per character at size 1
+  auto centred = [&](const char *text, uint8_t size, int16_t y) {
+    epdDisplay.setTextSize(size);
+    epdDisplay.setCursor(max(0, (panelWidth - (int)strlen(text) * 6 * size) / 2), y);
+    epdDisplay.print(text);
+  };
+
+  epdDisplay.setRotation(0);
+  epdDisplay.setTextColor(GxEPD_BLACK, GxEPD_WHITE);
+  epdDisplay.setFont(0);
+
+  epdDisplay.setFullWindow();
+  epdDisplay.firstPage();
+  do
+  {
+    epdDisplay.fillScreen(GxEPD_WHITE);
+    centred(word, 4, 70);
+    centred(line1, 1, 125);
+    centred(line2, 1, 137);
+    centred(line3, 1, 149);
+    epdDisplay.drawFastHLine(0, 226, 120, GxEPD_BLACK);
+    drawEinkFooter();
   }
   while (epdDisplay.nextPage());
 
@@ -830,6 +1001,7 @@ void display_value(float val, String unit, int16_t x, int16_t y) {
 }
 
 void display_eink() {
+
   // display system time in DD-MM-YYYY HH:MM:SS using configured timezone + DST
   time_t now = time(NULL);
   time_t adj = now + (cfg.timezoneMinutes + cfg.dstOffsetMinutes) * 60;
@@ -911,17 +1083,7 @@ void display_eink() {
     epdDisplay.printf("%s", sysTimeStr);
     epdDisplay.drawFastHLine(0, 226, 120, GxEPD_BLACK);
 
-    // draw device name and firmware version
-    epdDisplay.setCursor(3, 228);
-    epdDisplay.printf("%s", cfg.wl2g4.name.substring(0, 11));
-    epdDisplay.setCursor(78, 228);
-    epdDisplay.printf(MJLO_VERSION);
-
-    int width = map((int)battMillivolts, 2850, 4050, 0, 104);
-    width = max(0, min(104, width));
-    epdDisplay.drawRoundRect(7, 240, 106, 11, 2, GxEPD_BLACK);
-    epdDisplay.fillRect(8, 241, width, 9, GxEPD_BLACK);
-    epdDisplay.fillRect(8 + width, 241, 104 - width, 9, GxEPD_WHITE);
+    drawEinkFooter();
   }
   while (epdDisplay.nextPage());
 
@@ -1013,7 +1175,407 @@ bool copyDirRecursive(fs::FS &fsSrc, const char *srcPath, fs::FS &fsDst, const c
   return true;
 }
 
+// ============================================================
+// Power and theft handling
+//
+// The slide switch is a decoy: off only hides the device (no colour display,
+// LED or e-ink updates, button ignored) while it keeps measuring and sending,
+// and sets the `tampered` flag. Really off is the menu's "Power off" (hold),
+// +poweroff or a downlink; on again is holding the button for 3 s.
+// ============================================================
+
+uint32_t trackIntervalS() {
+  return (uint32_t)pwr.trackMinutes * 60;
+}
+
+// cfg.operation.timeout, but never so short that even a warm start cannot make it
+// (the menu offers 0 s, which would otherwise disable GNSS altogether)
+uint32_t gnssTimeoutS() {
+  return max((uint32_t)cfg.operation.timeout, (uint32_t)30);
+}
+
+// Notice slide switch changes, both while awake and on a wake caused by one
+void checkSwitch() {
+  // while really off the switch means nothing; pick up its position at power-on
+  if(pwr.off) {
+    switchWasOn = powerState;
+    return;
+  }
+  if(powerState == switchWasOn) {
+    return;
+  }
+  switchWasOn = powerState;
+
+  if(!powerState) {
+    Serial.println("[Theft] Slide switch turned off - hiding, flagging as tampered");
+    if(!pwr.tampered) {
+      pwr.tampered = true;
+      pwrSave();
+    }
+    trackEventPending = true;
+  } else {
+    Serial.println("[Theft] Slide switch turned on");
+    quietSince = tNow;
+  }
+}
+
+// USB proves the owner for `tampered`, a web login for both flags; `tampered`
+// also clears by itself after a day with the switch on and no motion. STOLEN
+// is deliberately not cleared by USB: anyone can plug a found box into a laptop.
+void checkFlagClearing() {
+  if(isMotion) {
+    quietSince = tNow;
+  }
+
+  bool changed = false;
+  if(webLoginPending) {
+    webLoginPending = false;
+    if(pwr.tampered || pwr.stolen) {
+      Serial.println("[Theft] Flags cleared by web login");
+      pwr.tampered = false;
+      pwr.stolen = false;
+      changed = true;
+    }
+  }
+  if(pwr.tampered && !pwr.stolen) {
+    if(usbState) {
+      Serial.println("[Theft] Tamper flag cleared by USB");
+      pwr.tampered = false;
+      changed = true;
+    } else if(powerState && tNow >= quietSince && tNow - quietSince >= TAMPER_CLEAR_S) {
+      Serial.println("[Theft] Tamper flag cleared after a quiet day");
+      pwr.tampered = false;
+      changed = true;
+    }
+  }
+  if(changed) {
+    pwrSave();
+  }
+}
+
+// Hidden while stolen, while only awake for a ping or for USB when really off,
+// and while the switch is off - unless USB is connected, so a box on the bench
+// stays usable
+void updateStealth(bool redraw) {
+  bool hide = pwr.stolen || offPing || (pwr.off && !usbState) || (!powerState && !usbState);
+  if(hide == displaySuppressed) {
+    return;
+  }
+  displaySuppressed = hide;
+  if(!redraw) {
+    return;
+  }
+
+  if(hide) {
+    if(deviceState == MENU) {
+      deviceState = prevDeviceState;
+      setDisplayStyle(displayStyles[styleNum], false);
+    }
+    displayAllOff();
+  } else {
+    VextOn();
+    setDisplayStyle(displayStyles[styleNum], true);
+  }
+}
+
+// GNSS shares Vext with the colour display, so powering it down also blanks that
+void gnssPowerUp() {
+  VextOn();
+  gps = TinyGPSPlus();
+  numConsecutiveFix = 0;
+  gpsFixLevel = GPS_NO_FIX;
+
+  // open GPS comms and configure for L1+L5, disabling GSA and GSV
+  Serial1.setTimeout(50);
+  Serial1.begin(115200, SERIAL_8N1, 33, 34);
+  Serial1.println("$CFGSYS,h35155*68");
+  Serial1.println("$CFGMSG,0,2,0*05");
+  Serial1.println("$CFGMSG,0,3,0*04");
+
+  gnssRunning = true;
+  gnssStartTime = tNow;
+}
+
+void gnssPowerDown() {
+  if(gnssRunning) {
+    Serial1.end();
+    gnssRunning = false;
+  }
+  doGNSS = false;
+  displayAllOff();
+  VextOff();
+}
+
+// After a timeout, skip the next 1, 3, 7, then 15 GNSS attempts; a fix or a
+// fresh boot starts over. Call only where GNSS would otherwise be started.
+bool gnssAllowed() {
+  if(gnssSkipCycles == 0) {
+    return true;
+  }
+  gnssSkipCycles--;
+  Serial.printf("[GNSS] Skipped after earlier timeouts (%d more to skip)\n", gnssSkipCycles);
+  return false;
+}
+
+// Setting the clock from GNSS makes system time jump (from seconds-since-boot to
+// epoch on a first fix), so shift every stored timestamp along with it
+void syncClockFromGPS() {
+  int64_t before = time(NULL);
+  setSystemTimeFromGPS();
+  int64_t delta = (int64_t)time(NULL) - before;
+  if(delta == 0) {
+    return;
+  }
+  auto shift   = [delta](uint32_t &t) { t = (uint32_t)((int64_t)t + delta); };
+  auto shiftNZ = [delta](uint32_t &t) { if(t) t = (uint32_t)((int64_t)t + delta); };
+  shift(quietSince);
+  shift(gnssStartTime);
+  shift(nextUplink);
+  shift(prevUplink);
+  shiftNZ(lastTrackUplink);
+  shiftNZ(nextOffPing);
+  tNow = time(NULL);
+}
+
+void gnssGotFix() {
+  gnssFailStreak = 0;
+  gnssSkipCycles = 0;
+  positionStale = false;
+  syncClockFromGPS();
+}
+
+void gnssGiveUp() {
+  Serial.printf("[GNSS] No fix within %d s - continuing without position\n", gnssTimeoutS());
+  if(gnssFailStreak < 4) {
+    gnssFailStreak++;
+  }
+  gnssSkipCycles = (1 << gnssFailStreak) - 1;
+  positionStale = true;
+  gnssPowerDown();
+}
+
+// Whether a tracking uplink should follow the current cycle. Stolen devices
+// track on their own schedule instead, see sendTrackUplink().
+bool trackDue() {
+  if(pwr.stolen || !node.isActivated() || battMillivolts < TRACK_LOW_MV) {
+    return false;
+  }
+  bool never = (lastTrackUplink == 0);
+  uint32_t since = (tNow >= lastTrackUplink) ? tNow - lastTrackUplink : UINT32_MAX;
+  if(trackEventPending) {
+    return never || since >= TRACK_EVENT_MIN_S;
+  }
+  if(!pwr.tampered && !gnssFallbackWanted) {
+    return false;
+  }
+  // MEDIUM of slack, so that a 15 min interval keeps up with a 15 min cycle
+  return never || since + MEDIUM >= trackIntervalS();
+}
+
+// The state to start a cycle in once the LoRaWAN session is up
+DeviceStates cycleStartState() {
+  if(offPing) {
+    afterTrack = SLEEP;
+    return TRACK_SCAN;
+  }
+  if(pwr.stolen) {
+    if(battMillivolts < TRACK_LOW_MV) {
+      return SLEEP;
+    }
+    // moving: pull the next tracking uplink forward to the short interval
+    if(isMotion && lastTrackUplink && lastTrackUplink + trackIntervalS() < nextUplink) {
+      nextUplink = lastTrackUplink + trackIntervalS();
+    }
+    if(lastTrackUplink == 0 || trackEventPending || tNow + MEDIUM >= nextUplink) {
+      afterTrack = SLEEP;
+      return TRACK_SCAN;
+    }
+    return SLEEP;
+  }
+  return doGNSS ? START_GNSS : START_PM;
+}
+
+// Port 128: flags, battery, n access points (7 bytes each), optional GNSS block
+void sendTrackUplink() {
+  bool withPos = positionValid();
+  uint8_t n = min(trackApCount, (uint8_t)(withPos ? TRACK_MAX_APS - 1 : TRACK_MAX_APS));
+
+  uint8_t flags = 0;
+  if(powerState)                    flags |= TRACK_FLAG_SWITCH_ON;
+  if(pwr.tampered)                  flags |= TRACK_FLAG_TAMPERED;
+  if(pwr.stolen)                    flags |= TRACK_FLAG_STOLEN;
+  if(pwr.off)                       flags |= TRACK_FLAG_OFF;
+  if(usbState)                      flags |= TRACK_FLAG_USB;
+  if(isMotion || wasMotion)         flags |= TRACK_FLAG_MOVED;
+  if(withPos)                       flags |= TRACK_FLAG_POSITION;
+  if(trackEventPending)             flags |= TRACK_FLAG_EVENT;
+
+  frameUp[0] = flags;
+  frameUp[1] = batteryByte();
+  frameUp[2] = n;
+  memcpy(&frameUp[3], trackAps, n * TRACK_AP_SIZE);
+  frameUpSize = 3 + n * TRACK_AP_SIZE;
+  if(withPos) {
+    frameUpSize += appendGnssBlock(&frameUp[frameUpSize]);
+  }
+  fPort = TRACK_PORT;
+
+  radio.standby();
+  // outside the normal cycle, pick the datarate the way SENDRECEIVE does
+  if(pwr.stolen || pwr.off) {
+    if(isMotion) {
+      node.setADR(false);
+      node.setDatarate(2);
+    } else {
+      node.setADR(true);
+    }
+  }
+  int16_t window = node.sendReceive(frameUp, frameUpSize, fPort, frameDown, &frameDownSize,
+                                    false, &eventUp, &eventDown);
+  if(window < 0) {
+    PRINTF("[LoRaWAN] Error while sending tracking uplink: code %d\r\n", window);
+  }
+  if(window > 0) {
+    wasDownlink = true;
+    parseDownlink();
+  } else {
+    wasDownlink = false;
+  }
+  rssi = radio.getRSSI();
+  snr = radio.getSNR();
+  radio.sleep();
+
+  writeUplinkToLog();
+
+  tNow = time(NULL);                // sendReceive() is blocking
+  lastTrackUplink = tNow ? tNow : 1;
+  trackEventPending = false;
+  gnssFallbackWanted = false;
+  trackApCount = 0;
+
+  if(offPing) {
+    nextOffPing = tNow + OFF_PING_INTERVAL;
+    offPing = false;
+  }
+
+  if(pwr.stolen) {
+    // every interval while moving, every 4 intervals while still
+    motionSinceTrack = isMotion;
+    isMotion = false;
+    attachInterrupt(ACC_INT, onMotion, RISING);   // re-attach motion detection
+    if(gnssRunning) {
+      gnssPowerDown();
+    }
+    scheduleUplink(trackIntervalS() * (motionSinceTrack ? 1 : 4), tNow);
+    Serial.printf("[Track] Next tracking uplink in %d s\n", nextUplink - tNow);
+  }
+}
+
+// Called from setup() on a button wake while really off
+bool waitPowerOnHold() {
+  pinMode(KEY, INPUT);
+  uint32_t start = millis();
+  while(digitalRead(KEY) == LOW) {
+    if(millis() - start >= POWER_ON_HOLD_MS) {
+      return true;
+    }
+    delay(10);
+  }
+  return false;
+}
+
+void powerOffNow() {
+  Serial.println("[Power] Powering off");
+  bool showScreen = !displaySuppressed;
+
+  pwr.off = true;
+  pwrSave();
+  nextOffPing = tNow + OFF_PING_INTERVAL;
+
+  if(wifiMode != WIFI_MODE_NULL) {
+    wifiDisable();
+  }
+  pinMode(V5_CTRL, OUTPUT);
+  digitalWrite(V5_CTRL, LOW);         // particulate matter sensor and its fan
+  sen5xNeedsReset = true;
+  if(gnssRunning) {
+    Serial1.end();
+    gnssRunning = false;
+  }
+  radio.sleep();
+
+  displayAllOff();
+  if(showScreen) {
+    pinMode(EPD_BUSY, INPUT);
+    display_status("UIT", "Houd de knop 3 s", "ingedrukt om aan", "te zetten");
+  }
+  VextOff();
+  displaySuppressed = true;
+
+  sleepOff();
+}
+
+// Menu "Operation > Power off": hold the button for 5 s to confirm. Blocks
+// until confirmed, released early, or 10 s without a press.
+void menuPowerOff(int val) {
+  (void)val;
+  if(pwr.stolen || displaySuppressed) {
+    return;
+  }
+
+  st7735.fillScreen(ST7735_BLACK);
+  st7735.setTextSize(1);
+  st7735.setTextColor(ST7735_WHITE, ST7735_BLACK);
+  st7735.setCursor(10, 30);
+  st7735.print("Power off?");
+  st7735.setCursor(4, 50);
+  st7735.print("Hold button");
+  st7735.setCursor(4, 60);
+  st7735.print("for 5 s.");
+  st7735.setCursor(4, 80);
+  st7735.print("Do nothing");
+  st7735.setCursor(4, 90);
+  st7735.print("to cancel.");
+
+  uint32_t start = millis();
+  while(digitalRead(KEY) == HIGH && millis() - start < 10000) {
+    delay(10);
+  }
+  if(digitalRead(KEY) == LOW) {
+    uint32_t pressed = millis();
+    int shown = -1;
+    while(digitalRead(KEY) == LOW) {
+      uint32_t held = millis() - pressed;
+      if(held >= POWER_OFF_HOLD_MS) {
+        powerOffNow();                // does not return
+      }
+      int left = (POWER_OFF_HOLD_MS - held + 999) / 1000;
+      if(left != shown) {
+        st7735.setTextSize(3);
+        st7735.setCursor(31, 115);
+        st7735.print(left);
+        shown = left;
+      }
+      delay(10);
+    }
+  }
+
+  // cancelled: forget whatever the button interrupts recorded meanwhile
+  buttonPressed = false;
+  buttonReleased = false;
+  buttonActive = false;
+  buttonSwitched = false;
+  startPress = endPress = lastPress = millis();
+  attachInterrupt(KEY, onKeyPress, FALLING);
+}
+
 void handleActionButton() {
+  // a hidden device ignores the button
+  if(displaySuppressed) {
+    buttonSwitched = false;
+    return;
+  }
+
   // if this is called when the button isn't released yet,
   // cycle to the next display style and move the button start time forward
   if(!buttonReleased) {
@@ -1075,10 +1637,38 @@ void setup() {
   battMillivolts = analogReadMilliVolts(BAT_ADC) * 4.9f;
 
   tNow = time(NULL);
+  wakeup_reason = esp_sleep_get_wakeup_cause();
 
-  // first, check if tracker is enabled or connected to USB
-  if(!powerState && !usbState) {
-    turnOff();
+  // first, restore the power and theft state; RTC memory only survives deep sleep
+  pwrLoad();
+  if(wakeup_reason < ESP_SLEEP_WAKEUP_EXT0) {
+    switchWasOn = powerState;
+    quietSince = tNow;
+  }
+
+  // really off: a button wake must be held to power on, a timer wake is the
+  // daily ping, and USB keeps the device awake as it always has
+  if(pwr.off) {
+    if(wakeup_reason == ESP_SLEEP_WAKEUP_EXT0 && waitPowerOnHold()) {
+      Serial.println("[Power] Powered on by button");
+      pwr.off = false;
+      pwrSave();
+      for(int i = 0; i < 3; i++) {
+        digitalWrite(LED_B, HIGH);
+        delay(100);
+        digitalWrite(LED_B, LOW);
+        delay(100);
+      }
+      // carry on exactly as after a fresh boot
+      poweredOnByButton = true;
+      wakeup_reason = ESP_SLEEP_WAKEUP_UNDEFINED;
+      switchWasOn = powerState;
+      quietSince = tNow;
+    } else if(wakeup_reason == ESP_SLEEP_WAKEUP_TIMER && battMillivolts >= TRACK_LOW_MV) {
+      offPing = true;
+    } else if(!usbState) {
+      turnOff();
+    }
   }
 
   // next, check if battery has enough juice
@@ -1086,19 +1676,24 @@ void setup() {
     goLowPower();
   }
 
+  // the slide switch only hides the device now
+  checkSwitch();
+  updateStealth(false);
+
   // third, handle wakeup reason & behaviour
-  wakeup_reason = esp_sleep_get_wakeup_cause();
 
   // if not woken from sleep, please transmit asap
   if(wakeup_reason < ESP_SLEEP_WAKEUP_EXT0) {
     scheduleUplink(0, tNow);
-  
-  // woken by motion interrupt: please transmit asap
-  } else 
+
+  // woken by motion interrupt: please transmit asap (stolen: see cycleStartState())
+  } else
   if(wakeup_reason == ESP_SLEEP_WAKEUP_EXT0) {
     isMotion = true;
-    scheduleUplink(0, tNow);
-  
+    if(!pwr.stolen) {
+      scheduleUplink(0, tNow);
+    }
+
   // woken by power-on or action button
   } else
   if(wakeup_reason == ESP_SLEEP_WAKEUP_EXT1) {
@@ -1122,7 +1717,7 @@ void setup() {
   if(usbState) {
     setupSerial();
   }
-  
+
   loadConfig();
 
   Serial.printf("Starting filesystem...\n");
@@ -1130,7 +1725,7 @@ void setup() {
 
   // initialize SPI for radio and SD card
   spiSX.begin(SXSD_SCK, SXSD_MISO, SXSD_MOSI, SX_CS);              // SCK/CLK, MISO, MOSI, NSS/CS
-  if(SD.begin(SD_CS, spiSX)) {
+  if(!offPing && SD.begin(SD_CS, spiSX)) {
     Serial.println("SD card mounted.");
     // check if SD card is really present & writable
     uint64_t cardSize = SD.cardSize() / (1024ULL * 1024ULL);
@@ -1154,7 +1749,7 @@ void setup() {
 
     Serial.println("Copy complete.");
 
-    for(int i = 0; i < 10; i++) {
+    for(int i = 0; i < 10 && !displaySuppressed; i++) {
       digitalWrite(LED_B, HIGH);
       delay(50);
       digitalWrite(LED_B, LOW);
@@ -1181,7 +1776,10 @@ void setup() {
 
   epdDisplay.epd2.selectSPI(spiST, SPISettings(4000000, MSBFIRST, SPI_MODE0));
   epdDisplay.init(115200, true, 2, false);
-  if(wakeup_reason < ESP_SLEEP_WAKEUP_EXT0) {
+  // (hidden at power-on, "UIT" stays: it then looks off while it runs)
+  if(poweredOnByButton && !displaySuppressed) {
+    display_status("AAN", "Eerste meting", "volgt", "");
+  } else if(wakeup_reason < ESP_SLEEP_WAKEUP_EXT0 && !displaySuppressed) {
     display_battery();
   }
 
@@ -1206,10 +1804,15 @@ void setup() {
     readDip();
   }
 
-  if(dipGnss && isMotion) {
+  // stolen devices and daily pings use GNSS only as a fallback, see TRACK_SCAN
+  bool wantGnss = dipGnss && isMotion && !pwr.stolen && !offPing;
+  if(wantGnss && gnssAllowed()) {
     doGNSS = true;
   } else {
     doGNSS = false;
+    if(isMotion) {
+      positionStale = true;     // moved, so the last fix no longer applies
+    }
     memcpy(&gps, gpsBuf, sizeof(TinyGPSPlus));
     VextOff();
   }
@@ -1232,18 +1835,14 @@ void setup() {
     Serial.println("Restored session - activating:");
     lwActivate();
 
-    // start measuring
-    if(doGNSS) {
-      deviceState = START_GNSS;
-    } else {
-      deviceState = START_PM;
-    }
+    // start measuring (or tracking)
+    deviceState = cycleStartState();
   }
 
   Serial.printf("DeviceState: %d\n", (uint8_t)deviceState);
 
   // if we need to do GNSS or the device is just powered on, show the OLED display
-  if(deviceState <= START_GNSS || wakeup_reason == ESP_SLEEP_WAKEUP_EXT1) {
+  if(!displaySuppressed && (deviceState <= START_GNSS || wakeup_reason == ESP_SLEEP_WAKEUP_EXT1)) {
     VextOn();
     setDisplayStyle(displayStyles[styleNum], true);
   }
@@ -1273,7 +1872,7 @@ void setup() {
 void handleSerialNmea() {
   int sec = gps.time.second();
 
-  if(Serial1.available()) {
+  if(Serial1.available() && !displaySuppressed) {
     analogWrite(LED_B, 128);
   }
   while (Serial1.available()) {
@@ -1304,6 +1903,12 @@ void loop() {
   delay(10);
   tNow = time(NULL);
 
+  // a downlink asked for it during the previous uplink
+  if(powerOffRequested) {
+    powerOffRequested = false;
+    powerOffNow();
+  }
+
   // as action button depends on timing, handle first
   if(buttonPressed) {
     startPress = millis();
@@ -1324,10 +1929,15 @@ void loop() {
   powerState = digitalRead(POWER) == HIGH;
   usbState = usb_serial_jtag_is_connected();
 
-  // if neither powered nor charging, turn off
-  if(!powerState && !usbState) {
+  // really off, and USB (which kept it awake) was unplugged or the ping is done
+  if(pwr.off && !usbState && !offPing) {
     turnOff();
   }
+
+  // the slide switch no longer turns the device off; it only hides it
+  checkSwitch();
+  checkFlagClearing();
+  updateStealth(true);
 
   // // if low battery, turn off
   // if(battMillivolts < 2000 && deviceState < SENDRECEIVE) {
@@ -1380,11 +1990,7 @@ void loop() {
         scheduleUplink(uplinkOffset, prevUplink);
 
         if(node.isActivated()) {
-          if(doGNSS) {
-            deviceState = START_GNSS;
-          } else {
-            deviceState = START_PM;
-          }
+          deviceState = cycleStartState();
         } else {
           deviceState = SLEEP;
         }
@@ -1392,17 +1998,9 @@ void loop() {
       break;
     }
     case(START_GNSS): {
-      VextOn();
+      gnssPowerUp();
       displayStyle->displayFull();
-      gps = TinyGPSPlus();
 
-      // open GPS comms and configure for L1+L5, disabling GSA and GSV
-      Serial1.setTimeout(50);
-      Serial1.begin(115200, SERIAL_8N1, 33, 34);
-      Serial1.println("$CFGSYS,h35155*68");
-      Serial1.println("$CFGMSG,0,2,0*05");
-      Serial1.println("$CFGMSG,0,3,0*04");
- 
       deviceState = WAIT_SATELLITE;
       break;
     }
@@ -1418,6 +2016,12 @@ void loop() {
         Serial.printf("% 8.5f, % 7.5f | HDOP % 4.1f | % 2d sats\n", gps.location.lat(), gps.location.lng(),
                         gps.hdop.hdop(), gps.satellites.value());
 
+        deviceState = START_PM;
+
+      // not a single satellite within the timeout: most likely indoors, so stop
+      // waiting (and powering the receiver) and measure without a position
+      } else if(tNow - gnssStartTime >= gnssTimeoutS()) {
+        gnssGiveUp();
         deviceState = START_PM;
       }
 
@@ -1581,12 +2185,17 @@ void loop() {
         Serial.printf("% 8.5f, % 7.5f | % 3.2f | % 2d\n", gps.location.lat(), gps.location.lng(),
                         gps.hdop.hdop(), gps.satellites.value());
         
-        setSystemTimeFromGPS();
-        
+        gnssGotFix();
+
+        deviceState = SENDRECEIVE;
+
+      // no fix within the timeout (counted from starting the receiver): send
+      // the measurements without a position rather than waiting indefinitely
+      } else if (tNow > nextUplink && tNow - gnssStartTime >= gnssTimeoutS()) {
+        gnssGiveUp();
         deviceState = SENDRECEIVE;
       }
-      // TODO wrap back around to measuring while no GNSS fix
-      
+
       break;
     }
     case(SENDRECEIVE): {
@@ -1597,7 +2206,11 @@ void loop() {
         for(uint8_t drNew = 5; drNew >= 0; drNew--) {
           node.setDatarate(drNew);
           const uint8_t data[1] = { drNew };
-          uint8_t rxWindow = node.sendReceive(data, 1, 128, true);
+          // receive into frameDown so that parseDownlink() acts on this downlink,
+          // not on the previous one (which could replay a port 128 command);
+          // signed, so that an error code does not read as a receive window
+          int16_t rxWindow = node.sendReceive(data, 1, 128, frameDown, &frameDownSize,
+                                              true, &eventUp, &eventDown);
           if(rxWindow > 0) {
             parseDownlink();
             break;
@@ -1622,7 +2235,15 @@ void loop() {
       uint32_t airtime = node.getLastToA();
 
       radio.sleep();
-      
+
+      // moved without a GNSS position (receiver off by DIP, timed out or
+      // skipped): ask for a Wi-Fi tracking uplink instead
+      if(dipGnss && positionValid()) {
+        gnssFallbackWanted = false;
+      } else if(isMotion) {
+        gnssFallbackWanted = true;
+      }
+
       wasMotion = isMotion;
       isMotion = false;
       attachInterrupt(ACC_INT, onMotion, RISING);   // re-attach motion detection
@@ -1649,58 +2270,126 @@ void loop() {
       displayStyle->deinit();
 
       pinMode(EPD_BUSY, INPUT);
-      display_eink();
+      // a hidden device keeps the e-ink as it was
+      if(!displaySuppressed) {
+        display_eink();
+      }
+
+      // no motion (or stolen, which tracks instead of measuring): go to sleep
+      DeviceStates next = SLEEP;
 
       // motion: read DIP and keep going
-      if(wasMotion) {
+      if(wasMotion && !pwr.stolen) {
 
+        // reading the DIP switches requires Vext, which is off without GNSS
+        bool vextWasOn = vextIsOn;
+        if(!vextWasOn) {
+          VextOn();
+          delay(100);
+        }
         Serial.println("Reading DIP registers");
         readDip();
 
-        // if we didn't do GNSS yet, start the module
-        if(!doGNSS && dipGnss) {
-          deviceState = START_GNSS;
-          doGNSS = true;
+        if(dipGnss && (doGNSS || gnssAllowed())) {
+          // if we didn't do GNSS yet, start the module
+          if(!doGNSS) {
+            next = START_GNSS;
+            doGNSS = true;
 
-        // if we were already doing GNSS, just go to wait for fix
-        } else if(dipGnss) {
-          displayStyle->displayFull();
-          deviceState = WAIT_SATELLITE;
+          // if we were already doing GNSS, just go to wait for fix
+          } else {
+            displayStyle->displayFull();
+            gnssStartTime = tNow;
+            next = WAIT_SATELLITE;
+          }
 
-        // if not doing GNSS, go to PM measurement
+        // if not doing GNSS (off by DIP, or skipped after timeouts), go to PM measurement
         } else {
-          deviceState = START_PM;
+          positionStale = true;
+          if(doGNSS) {
+            gnssPowerDown();
+          } else if(!vextWasOn) {
+            VextOff();
+          }
+          next = START_PM;
         }
-
-      // no motion: just go to sleep
-      } else {
-        deviceState = SLEEP;
-
       }
-      
+
+      // a tracking uplink goes out between this cycle and the next
+      if(trackDue()) {
+        afterTrack = next;
+        deviceState = TRACK_SCAN;
+      } else {
+        deviceState = next;
+      }
+
       break;
     }
     case(SLEEP): {
+      if(trackDue()) {
+        afterTrack = SLEEP;
+        deviceState = TRACK_SCAN;
+        break;
+      }
+
+      // stolen but too flat to track: look again tomorrow
+      if(pwr.stolen && battMillivolts < TRACK_LOW_MV && tNow + MEDIUM >= nextUplink) {
+        scheduleUplink(OFF_PING_INTERVAL, tNow);
+      }
+
+      // the next cycle has to start within MEDIUM seconds anyway
+      // (always the case for FAST/MEDIUM intervals), so sleeping is pointless;
+      // a stolen device tracks instead of measuring
+      if(node.isActivated() && (tNow + MEDIUM >= nextUplink || (pwr.stolen && trackEventPending))) {
+        if(pwr.stolen) {
+          afterTrack = SLEEP;
+          deviceState = TRACK_SCAN;
+        } else {
+          deviceState = START_PM;
+        }
+        break;
+      }
+
       // if something is happening, stay active
       if(wifiMode || usbState) {
         if(!node.isActivated()) {
           deviceState = JOIN;
-        } else if(tNow + MEDIUM >= nextUplink) {
-          deviceState = START_PM;
         }
         break;
       }
-      // the next measurement cycle has to start within MEDIUM seconds anyway
-      // (always the case for FAST/MEDIUM intervals), so sleeping is pointless
-      if(node.isActivated() && tNow + MEDIUM >= nextUplink) {
-        deviceState = START_PM;
-        break;
-      }
+
       VextOff();
       turnOff();
-      
+
       deviceState = JOIN;
-      break;  
+      break;
+    }
+    case(TRACK_SCAN): {
+      trackApCount = wifiScanTop(trackAps, TRACK_MAX_APS);
+
+      // stolen and hardly any Wi-Fi around: try GNSS, whatever the DIP switch says
+      if(pwr.stolen && trackApCount < 2 && gnssAllowed()) {
+        gnssPowerUp();
+        deviceState = TRACK_GNSS;
+      } else {
+        deviceState = TRACK_SEND;
+      }
+      break;
+    }
+    case(TRACK_GNSS): {
+      if(gpsFixLevel == GPS_GOOD_FIX) {
+        gnssGotFix();
+        deviceState = TRACK_SEND;
+      } else if(tNow - gnssStartTime >= gnssTimeoutS()) {
+        gnssGiveUp();
+        deviceState = TRACK_SEND;
+      }
+      break;
+    }
+    case(TRACK_SEND): {
+      sendTrackUplink();
+      deviceState = afterTrack;
+      break;
     }
     case MENU:
     {

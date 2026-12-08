@@ -20,6 +20,7 @@ AsyncWebServer server(80);
 wifi_mode_t wifiMode = WIFI_MODE_NULL;
 IPAddress    IP;
 volatile bool webAccelPending = false;
+volatile bool webLoginPending = false;
 
 static AsyncEventSource gnssEvents("/api/gnss");
 static AsyncEventSource accelEvents("/api/accel");
@@ -1222,6 +1223,7 @@ static void handleLogin(AsyncWebServerRequest *req) {
   }
 
   Serial.println("[Web] Login OK");
+  webLoginPending = true;
   sendWithCookie(req, 200, "application/json", F("{\"ok\":true}"));
 }
 

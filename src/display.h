@@ -38,7 +38,13 @@ uint8_t oldH = 0xFF, oldM = 0xFF, oldS = 0xFF;
 
 char devAddrText[15];
 
+// While set, the colour display refuses to switch on, so that a device that
+// looks switched off stays dark. Drawing calls still run, but to a panel that
+// is either uninitialised or has its backlight off.
+bool displaySuppressed = false;
+
 void loadMenus();
+void menuPowerOff(int val);   // main.cpp
 
 enum DisplaySymbols {
   SYMBOL_LORAWAN,
@@ -62,6 +68,9 @@ class DisplayStyle {
   public:
     void init() {
       if(!this->active) {
+        if(displaySuppressed) {
+          return;
+        }
         pinMode(TFT_BL, OUTPUT);
         digitalWrite(TFT_BL, HIGH);
         st7735.initR(INITR_MINI160x80_PLUGIN);  // initialize ST7735S chip, mini display
@@ -810,6 +819,19 @@ enum DisplayMenus {
 DisplayMenu* displayMenus[NUM_MENUS];
 DisplayMenu* menu;
 
+// Switch the backlight off for every style and menu; each keeps its own
+// `active` flag, so they all re-initialise the panel the next time they draw
+void displayAllOff() {
+  for(int i = 0; i < NUM_STYLES; i++) {
+    displayStyles[i]->deinit();
+  }
+  for(int i = 0; i < NUM_MENUS; i++) {
+    if(displayMenus[i]) {
+      displayMenus[i]->deinit();
+    }
+  }
+}
+
 // 0xB5F6  = gray
 // 0x97D2  = green
 // 0xFB0F  = red
@@ -914,7 +936,8 @@ void loadMenus() {
   displayMenus[MENU_OPER]->setCallback(2, "Timeout     >", 0x97D2, false, selectMenu, MENU_TMT);
   displayMenus[MENU_OPER]->setCallback(3, cfg.operation.sleep ? "Sleep (ON)" : "Sleep (OFF)", 0x97D2, true, [](int v){ cfg.operation.sleep = !cfg.operation.sleep; });
   displayMenus[MENU_OPER]->setCallback(4, cfg.operation.mobile ? "Mobile (ON)" : "Mobile (OFF)", 0x97D2, true, [](int v){ cfg.operation.mobile = !cfg.operation.mobile; });
-  displayMenus[MENU_OPER]->setCallback(5, "- Exit menu -", 0xFB0F, true,  NULL);
+  displayMenus[MENU_OPER]->setCallback(5, "Power off",     0x97D2, true,  menuPowerOff);
+  displayMenus[MENU_OPER]->setCallback(6, "- Exit menu -", 0xFB0F, true,  NULL);
 
   displayMenus[MENU_INT] = new DisplayMenu(80, 160);
   displayMenus[MENU_INT]->setCallback(0, "Interval",       0xB5F6, false, NULL);
