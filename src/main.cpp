@@ -31,6 +31,7 @@
 #include "sercmd.h"
 #include "display.h"
 #include "powerstate.h"
+#include "button.h"
 
 #include <SD.h>
 
@@ -100,13 +101,10 @@ bool powerIsLow = false;
 RTC_DATA_ATTR uint64_t wakePins1 = 0;
 RTC_DATA_ATTR int numStationaryUplinks = 0;
 
-bool buttonPressed = false;
-bool buttonActive = false;
-bool buttonReleased = false;
-bool buttonSwitched = false;
-long startPress = 0;
-long endPress = 0;
-long lastPress = 0;
+bool buttonActive = false;         // pressed, release not seen yet
+bool buttonSwitched = false;       // this press switched the display style
+uint32_t startPress = 0;
+uint32_t endPress = 0;
 bool wasMotion = false;
 bool printGNSS = false;
 
@@ -135,19 +133,7 @@ uint32_t gnssStartTime = 0;
 uint8_t trackAps[TRACK_MAX_APS * TRACK_AP_SIZE];
 uint8_t trackApCount = 0;
 
-void onKeyPress();
-void onKeyRelease();
 void powerOffNow();
-
-IRAM_ATTR void onKeyPress() {
-  buttonPressed = true;
-  attachInterrupt(KEY, onKeyRelease, RISING);       // action button
-}
-
-IRAM_ATTR void onKeyRelease() {
-  buttonReleased = true;
-  attachInterrupt(KEY, onKeyPress, FALLING);        // action button
-}
 
 IRAM_ATTR void onMotion() {
   detachInterrupt(ACC_INT);
@@ -482,6 +468,7 @@ void VextOff() {
   pinMode(V_EXT, OUTPUT);
   digitalWrite(V_EXT, LOW);
   vextIsOn = false;
+  displayAllOff();    // the colour display lost power, so it has to be initialised again
   displayBusPark();
 }
 
@@ -559,8 +546,8 @@ void displayBusUnpark() {
 //   sleep is also timed against a fresh calibration and the difference waited
 //   out. That difference adds up from the end of the uplink, as RX2 is timed
 //   from there too.
-// No light sleep on USB, Wi-Fi, BLE or with Vext on. Only the timer wakes it, so
-// a button press or motion pulse during the wait is missed.
+// No light sleep on USB, Wi-Fi, BLE or with Vext on. The button ends it early
+// (and the wait goes on awake); a motion pulse during it is missed.
 int64_t lwSleepSkewUs = 0;    // how far millis() ran ahead since the end of the uplink
 
 void lwSleep(RadioLibTime_t ms) {
@@ -593,8 +580,12 @@ void lwSleep(RadioLibTime_t ms) {
     uint64_t rtc0 = rtc_time_get();
     int64_t us0 = esp_timer_get_time();
     esp_sleep_enable_timer_wakeup((uint64_t)max(end - us0 - earlyUs, (int64_t)1000));
+    gpio_wakeup_enable((gpio_num_t)KEY, GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
     esp_light_sleep_start();
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    gpio_wakeup_disable((gpio_num_t)KEY);
     int64_t us1 = esp_timer_get_time();
     uint64_t rtc1 = rtc_time_get();
 
@@ -653,7 +644,7 @@ void sleepOff() {
 
   // never arm the button while it is still held (e.g. right after the
   // power-off hold), or it would wake straight back up
-  pinMode(KEY, INPUT);
+  pinMode(KEY, INPUT_PULLUP);
   uint32_t start = millis();
   while(digitalRead(KEY) == LOW && millis() - start < 10000) {
     delay(10);
@@ -1088,11 +1079,16 @@ void display_battery() {
   displayBusPark();
 }
 
+// The e-ink shows a status screen. A partial refresh over its big word leaves a
+// faint image, so the measurements that replace it get a full refresh.
+bool einkShowsStatus = false;
+
 // a full-screen word with up to three lines of explanation, centred; used for
 // "UIT" when really off (so staff can tell it apart from a hidden device) and
 // "AAN" after powering on, until the first measurements replace it
 void display_status(const char *word, const char *line1, const char *line2, const char *line3) {
   displayBusUnpark();
+  einkShowsStatus = true;
 
   const int16_t panelWidth = 122;   // the built-in font is 6 px per character at size 1
   auto centred = [&](const char *text, uint8_t size, int16_t y) {
@@ -1154,7 +1150,12 @@ void display_eink() {
   epdDisplay.setTextColor(GxEPD_BLACK, GxEPD_WHITE);
   epdDisplay.setFont(0);
 
-  epdDisplay.setPartialWindow(0, 0, 120, 250);
+  if(einkShowsStatus) {
+    epdDisplay.setFullWindow();
+    einkShowsStatus = false;
+  } else {
+    epdDisplay.setPartialWindow(0, 0, 120, 250);
+  }
   epdDisplay.firstPage();
   do
   {
@@ -1608,7 +1609,7 @@ void sendTrackUplink() {
 
 // Called from setup() on a button wake while really off
 bool waitPowerOnHold() {
-  pinMode(KEY, INPUT);
+  pinMode(KEY, INPUT_PULLUP);
   uint32_t start = millis();
   while(digitalRead(KEY) == LOW) {
     if(millis() - start >= POWER_ON_HOLD_MS) {
@@ -1673,13 +1674,13 @@ void menuPowerOff(int val) {
   st7735.print("to cancel.");
 
   uint32_t start = millis();
-  while(digitalRead(KEY) == HIGH && millis() - start < 10000) {
+  while(!buttonDown() && millis() - start < 10000) {
     delay(10);
   }
-  if(digitalRead(KEY) == LOW) {
+  if(buttonDown()) {
     uint32_t pressed = millis();
     int shown = -1;
-    while(digitalRead(KEY) == LOW) {
+    while(buttonDown()) {
       uint32_t held = millis() - pressed;
       if(held >= POWER_OFF_HOLD_MS) {
         powerOffNow();                // does not return
@@ -1695,65 +1696,46 @@ void menuPowerOff(int val) {
     }
   }
 
-  // cancelled: forget whatever the button interrupts recorded meanwhile
-  buttonPressed = false;
-  buttonReleased = false;
+  // cancelled: forget the presses read here
+  buttonFlush();
   buttonActive = false;
   buttonSwitched = false;
-  startPress = endPress = lastPress = millis();
-  attachInterrupt(KEY, onKeyPress, FALLING);
+  startPress = endPress = millis();
 }
 
-void handleActionButton() {
+// `released`: called for a release, otherwise for a button held past displayTimout
+void handleActionButton(bool released) {
   // a hidden device ignores the button
   if(displaySuppressed) {
     buttonSwitched = false;
     return;
   }
 
-  // if this is called when the button isn't released yet,
-  // cycle to the next display style and move the button start time forward
-  if(!buttonReleased) {
+  // held: cycle to the next display style, and again after each displayTimout
+  if(!released) {
     styleNum += 1;
     styleNum %= NUM_STYLES;
     setDisplayStyle(displayStyles[styleNum], true);
     startPress = millis();
-
-    // mark that this button press was used to switch display styles
     buttonSwitched = true;
     return;
   }
 
-  // if this button press was used to switch display styles, ignore it
+  // the release of a press that switched display styles
   if(buttonSwitched) {
     buttonSwitched = false;
     return;
   }
 
-  // small debounce period to prevent false double-presses
-  if(startPress - lastPress < 20) {
-    return;
-  }
-  lastPress = millis();
-
-  // small false key press detection
-  if(endPress - startPress < 20) {
-    return;
-  }
-
-  // if no menu is open, open the menu
+  // a short press opens the menu, or moves to its next option
   if(deviceState != MENU) {
     prevDeviceState = deviceState;
     deviceState = MENU;
     selectMenu(MENU_MAIN);
-
     setDisplayStyle(menu, true);
-  } else 
-  // if menu is open, cycle through the available options
-  if(deviceState == MENU) {
+  } else {
     menu->next();
   }
-  
 }
 
 void setup() {
@@ -1813,6 +1795,10 @@ void setup() {
       turnOff();
     }
   }
+
+  // from here on, the button is read in the background (a press that woke the
+  // device is ignored until it is released)
+  buttonBegin();
 
   // next, check if battery has enough juice
   if(battMillivolts < 2750) {
@@ -1961,9 +1947,7 @@ void setup() {
     VextOff();
   }
 
-  pinMode(KEY, INPUT);
   pinMode(ACC_INT, INPUT);
-  attachInterrupt(KEY, onKeyPress, FALLING);        // action button
   attachInterrupt(ACC_INT, onMotion, RISING);       // accelerometer
 
   // start the state machine
@@ -2055,20 +2039,25 @@ void loop() {
     powerOffNow();
   }
 
-  // as action button depends on timing, handle first
-  if(buttonPressed) {
-    startPress = millis();
-    buttonPressed = false;
-    buttonActive = true;
+  // action button: the events carry their own time, so a press made while
+  // loop() was busy still counts with its real length
+  ButtonEvent event;
+  while(buttonEvent(event)) {
+    if(event.down) {
+      startPress = event.ms;
+      buttonActive = true;
+    } else if(buttonActive) {
+      endPress = event.ms;
+      buttonActive = false;
+      // held long enough to switch styles, but released before loop() saw it
+      if(!buttonSwitched && deviceState != MENU && endPress - startPress > displayTimout) {
+        handleActionButton(false);
+      }
+      handleActionButton(true);
+    }
   }
   if(buttonActive && deviceState != MENU && millis() - startPress > displayTimout) {
-    handleActionButton();
-  }
-  if(buttonReleased) {
-    endPress = millis();
-    handleActionButton();
-    buttonActive = false;
-    buttonReleased = false;
+    handleActionButton(false);
   }
 
   battMillivolts = analogReadMilliVolts(BAT_ADC) * 4.9f;

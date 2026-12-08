@@ -31,7 +31,8 @@ uint32_t displayTimout = 2500;
 SPIClass spiST(HSPI);
 Adafruit_ST7735 st7735 = Adafruit_ST7735(&spiST, 38, 40, 39);
 
-// the display lines are parked low while Vext is off, see main.cpp
+// main.cpp: Vext powers the colour display, and its lines are parked low while Vext is off
+void VextOn();
 void displayBusPark();
 void displayBusUnpark();
 uint32_t lastDisplayUpdate = 0;
@@ -75,7 +76,7 @@ class DisplayStyle {
         if(displaySuppressed) {
           return;
         }
-        displayBusUnpark();
+        VextOn();
         pinMode(TFT_BL, OUTPUT);
         digitalWrite(TFT_BL, HIGH);
         st7735.initR(INITR_MINI160x80_PLUGIN);  // initialize ST7735S chip, mini display
@@ -812,7 +813,6 @@ enum DisplayMenus {
   MENU_LORA,
   MENU_DR,
   MENU_DBM,
-  MENU_RELAY,
   MENU_OPER,
   MENU_INT,
   MENU_TMT,
@@ -852,10 +852,6 @@ void selectMenu(int val) {
       displayMenus[MENU_LORA]->setCallback(4, cfg.uplink.confirmed ? "Confirm (ON)" : "Confirm (OFF)", 0x97D2, true, [](int v){ cfg.uplink.confirmed = !cfg.uplink.confirmed; });
       break;
     }
-    case MENU_RELAY: {
-      displayMenus[MENU_RELAY]->setCallback(1, cfg.relay.enabled ? "Relay (ON)" : "Relay (OFF)", 0x97D2, true, [](int v){ cfg.relay.enabled = !cfg.relay.enabled; });
-      break;
-    }
     case MENU_OPER: {
       displayMenus[MENU_OPER]->setCallback(3, cfg.operation.sleep ? "Sleep (ON)" : "Sleep (OFF)", 0x97D2, true, [](int v){ cfg.operation.sleep = !cfg.operation.sleep; });
       displayMenus[MENU_OPER]->setCallback(4, cfg.operation.mobile ? "Mobile (ON)" : "Mobile (OFF)", 0x97D2, true, [](int v){ cfg.operation.mobile = !cfg.operation.mobile; });
@@ -883,9 +879,9 @@ void selectMenu(int val) {
 void loadMenus() {
   displayMenus[MENU_MAIN] = new DisplayMenu(80, 160);
   displayMenus[MENU_MAIN]->setCallback(0, "Uplink now   ", 0x97D2, true,  [](int v){scheduleUplink(0, tNow);});
-  displayMenus[MENU_MAIN]->setCallback(1, "Style       >", 0x97D2, false, selectMenu, MENU_STYLE);
-  displayMenus[MENU_MAIN]->setCallback(2, "LoRaWAN     >", 0x97D2, false, selectMenu, MENU_LORA);
-  displayMenus[MENU_MAIN]->setCallback(3, "Relay       >", 0x97D2, false, selectMenu, MENU_RELAY);
+  displayMenus[MENU_MAIN]->setCallback(1, "Power off",     0x97D2, true,  menuPowerOff);
+  displayMenus[MENU_MAIN]->setCallback(2, "Style       >", 0x97D2, false, selectMenu, MENU_STYLE);
+  displayMenus[MENU_MAIN]->setCallback(3, "LoRaWAN     >", 0x97D2, false, selectMenu, MENU_LORA);
   displayMenus[MENU_MAIN]->setCallback(4, "Operation   >", 0x97D2, false, selectMenu, MENU_OPER);
   displayMenus[MENU_MAIN]->setCallback(5, "Connections >", 0x97D2, false, selectMenu, MENU_CONN);
   displayMenus[MENU_MAIN]->setCallback(6, "About       >", 0x97D2, false, selectMenu, MENU_ABT);
@@ -930,19 +926,13 @@ void loadMenus() {
   displayMenus[MENU_DBM]->setCallback(5, " 0 dBm",        0x97D2, true,  [](int v) { String cmd = "+dBm=0"; execCommand(cmd); });
   displayMenus[MENU_DBM]->setCallback(6, "- Exit menu -", 0xFB0F, true,  NULL);
   
-  displayMenus[MENU_RELAY] = new DisplayMenu(80, 160);
-  displayMenus[MENU_RELAY]->setCallback(0, "Relay",         0xB5F6, false, NULL);
-  displayMenus[MENU_RELAY]->setCallback(1, cfg.relay.enabled ? "Relay (ON)" : "Relay (OFF)", 0x97D2, true, [](int v){ cfg.relay.enabled = !cfg.relay.enabled; });
-  displayMenus[MENU_RELAY]->setCallback(2, "- Exit menu -", 0xFB0F, true,  NULL);
-
   displayMenus[MENU_OPER] = new DisplayMenu(80, 160);
   displayMenus[MENU_OPER]->setCallback(0, "Set operation", 0xB5F6, false, NULL);
   displayMenus[MENU_OPER]->setCallback(1, "Interval    >", 0x97D2, false, selectMenu, MENU_INT);
   displayMenus[MENU_OPER]->setCallback(2, "Timeout     >", 0x97D2, false, selectMenu, MENU_TMT);
   displayMenus[MENU_OPER]->setCallback(3, cfg.operation.sleep ? "Sleep (ON)" : "Sleep (OFF)", 0x97D2, true, [](int v){ cfg.operation.sleep = !cfg.operation.sleep; });
   displayMenus[MENU_OPER]->setCallback(4, cfg.operation.mobile ? "Mobile (ON)" : "Mobile (OFF)", 0x97D2, true, [](int v){ cfg.operation.mobile = !cfg.operation.mobile; });
-  displayMenus[MENU_OPER]->setCallback(5, "Power off",     0x97D2, true,  menuPowerOff);
-  displayMenus[MENU_OPER]->setCallback(6, "- Exit menu -", 0xFB0F, true,  NULL);
+  displayMenus[MENU_OPER]->setCallback(5, "- Exit menu -", 0xFB0F, true,  NULL);
 
   displayMenus[MENU_INT] = new DisplayMenu(80, 160);
   displayMenus[MENU_INT]->setCallback(0, "Interval",       0xB5F6, false, NULL);
@@ -972,8 +962,7 @@ void loadMenus() {
   displayMenus[MENU_CONN]->setCallback(0, "Connections",   0xB5F6, false, NULL);
   displayMenus[MENU_CONN]->setCallback(1, usbOn ? "USB (ON)" : "USB (OFF)", 0x97D2, true, [](int v){ usbOn = !usbOn; });
   displayMenus[MENU_CONN]->setCallback(2, wifiMode ? "WiFi (ON)" : "WiFi (OFF)", 0x97D2, true, wifiEnable);
-  // displayMenus[MENU_CONN]->setCallback(3, ble.state ? "BLE (ON)" : "BLE (OFF)", 0x97D2, true, bleEnable);
-  displayMenus[MENU_CONN]->setCallback(4, "- Exit menu -", 0xFB0F, true,  NULL);
+  displayMenus[MENU_CONN]->setCallback(3, "- Exit menu -", 0xFB0F, true,  NULL);
   
   displayMenus[MENU_ABT] = new DisplayMenu(80, 160);
   displayMenus[MENU_ABT]->setCallback(0, "    About    ",   0xB5F6, false, NULL);
