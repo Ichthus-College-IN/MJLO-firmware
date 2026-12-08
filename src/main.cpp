@@ -125,6 +125,7 @@ RTC_DATA_ATTR uint8_t gnssSkipCycles = 0;       // GNSS attempts still to skip a
 
 bool offPing = false;               // awake only for the daily ping while really off
 bool poweredOnByButton = false;     // this boot is a power-on hold, replace "UIT" on the e-ink
+bool rockerWake = false;            // woken by the rocker: only for its tamper uplink, see setup()
 bool powerOffRequested = false;     // by downlink; handled at the top of loop()
 bool gnssRunning = false;
 bool vextIsOn = false;
@@ -1823,15 +1824,16 @@ void setup() {
       scheduleUplink(0, tNow);
     }
 
-  // woken by power-on or action button
+  // woken by the rocker or the action button
   } else
   if(wakeup_reason == ESP_SLEEP_WAKEUP_EXT1) {
     // get the reason for wakeup
     int pin = ext1WakePinStatus();
 
-    // if just powered on, reschedule only if next uplink is in the past
-    // otherwise, a repeated power-off - power-on would result in repeated uplinks
+    // the rocker only hides the device: it wakes for the tamper uplink (see
+    // checkSwitch()), not for a measurement out of schedule or the display
     if(pin == POWER) {
+      rockerWake = true;
       if(nextUplink < tNow) {
         scheduleUplink(MEDIUM, tNow);
       }
@@ -1965,14 +1967,15 @@ void setup() {
     Serial.println("Restored session - activating:");
     lwActivate();
 
-    // start measuring (or tracking)
-    deviceState = cycleStartState();
+    // start measuring (or tracking); after a rocker wake, SLEEP sends the
+    // tamper uplink and starts a cycle only when one is due
+    deviceState = rockerWake ? SLEEP : cycleStartState();
   }
 
   Serial.printf("DeviceState: %d\n", (uint8_t)deviceState);
 
-  // if we need to do GNSS or the device is just powered on, show the OLED display
-  if(!displaySuppressed && (deviceState <= START_GNSS || wakeup_reason == ESP_SLEEP_WAKEUP_EXT1)) {
+  // show the colour display when joining, for GNSS, or when woken by the button
+  if(!displaySuppressed && (deviceState <= START_GNSS || (wakeup_reason == ESP_SLEEP_WAKEUP_EXT1 && !rockerWake))) {
     VextOn();
     setDisplayStyle(displayStyles[styleNum], true);
   }
