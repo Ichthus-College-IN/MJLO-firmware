@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
+#include "soc/rtc.h"
 #include "driver/uart.h"
 
 #include <Wire.h>
@@ -431,6 +432,7 @@ void sendUplink() {
     PRINTF("[LoRaWAN] Error while sending uplink: code %d\r\n", window);
   }
   if(window > 0) {
+    PRINTF("[LoRaWAN] Downlink in RX%d: fPort %d, %d bytes", window, eventDown.fPort, (int)frameDownSize);
     wasDownlink = true;
     parseDownlink();
   } else {
@@ -546,6 +548,69 @@ void displayBusUnpark() {
     digitalWrite(pin, HIGH);
   }
   spiST.begin(TFTEPD_SCK, TFTEPD_MISO, TFTEPD_MOSI, TFT_CS);   // no-op if not ended
+}
+
+// LoRaWAN sleep callback. RadioLib calls it for every wait over 10 ms and times
+// the receive windows from when it returns:
+// - While the radio transmits or receives, return as soon as DIO1 rises.
+// - Before RX1 and RX2 the radio sleeps (BUSY high): light-sleep through most of
+//   the wait, at 5 mA instead of 45 mA. Light sleep moves millis() on by an
+//   estimate from the RC oscillator that can be some 15 ms off over 5 s, so the
+//   sleep is also timed against a fresh calibration and the difference waited
+//   out. That difference adds up from the end of the uplink, as RX2 is timed
+//   from there too.
+// No light sleep on USB, Wi-Fi, BLE or with Vext on. Only the timer wakes it, so
+// a button press or motion pulse during the wait is missed.
+int64_t lwSleepSkewUs = 0;    // how far millis() ran ahead since the end of the uplink
+
+void lwSleep(RadioLibTime_t ms) {
+  int64_t start = esp_timer_get_time();
+  bool radioAsleep = digitalRead(SX_BUSY) == HIGH;
+  delayMicroseconds(50);
+  radioAsleep = radioAsleep && digitalRead(SX_BUSY) == HIGH;
+
+  if(!radioAsleep) {
+    while(esp_timer_get_time() - start < (int64_t)ms * 1000 && digitalRead(SX_DIO1) == LOW) {
+      yield();
+    }
+    if(digitalRead(SX_DIO1) == HIGH && radio.checkIrq(RADIOLIB_IRQ_TX_DONE) == 1) {
+      lwSleepSkewUs = 0;
+    }
+    return;
+  }
+
+  int64_t end = start + (int64_t)ms * 1000 + lwSleepSkewUs;
+
+  if(ms > 200 && !usbState && wifiMode == WIFI_MODE_NULL && ble.state == BLE_INACTIVE && !vextIsOn) {
+    uint32_t period = rtc_clk_cal(RTC_CAL_RTC_MUX, 1024);    // ~7.5 ms
+    int64_t earlyUs = (20 + ms / 50) * 1000;                 // the wakeup timer runs on the RC too
+
+    // NSS must stay high (a low edge wakes the radio)
+    static const uint8_t heldPins[] = { SX_CS, V_EXT, V5_CTRL };
+    for(uint8_t pin : heldPins)    { gpio_hold_en((gpio_num_t)pin); }
+    for(uint8_t pin : displayPins) { gpio_hold_en((gpio_num_t)pin); }
+
+    uint64_t rtc0 = rtc_time_get();
+    int64_t us0 = esp_timer_get_time();
+    esp_sleep_enable_timer_wakeup((uint64_t)max(end - us0 - earlyUs, (int64_t)1000));
+    esp_light_sleep_start();
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    int64_t us1 = esp_timer_get_time();
+    uint64_t rtc1 = rtc_time_get();
+
+    int64_t skew = (us1 - us0) - (int64_t)rtc_time_slowclk_to_us(rtc1 - rtc0, period);
+    if(period && llabs(skew) < 200000) {    // a failed calibration returns 0
+      lwSleepSkewUs += skew;
+      end += skew;
+    }
+
+    for(uint8_t pin : heldPins)    { gpio_hold_dis((gpio_num_t)pin); }
+    for(uint8_t pin : displayPins) { gpio_hold_dis((gpio_num_t)pin); }
+  }
+
+  while(esp_timer_get_time() < end) {
+    yield();
+  }
 }
 
 // Right before esp_deep_sleep_start(); setup() releases the holds. The radio's
@@ -1505,6 +1570,7 @@ void sendTrackUplink() {
     PRINTF("[LoRaWAN] Error while sending tracking uplink: code %d\r\n", window);
   }
   if(window > 0) {
+    PRINTF("[LoRaWAN] Downlink in RX%d: fPort %d, %d bytes", window, eventDown.fPort, (int)frameDownSize);
     wasDownlink = true;
     parseDownlink();
   } else {
@@ -1901,6 +1967,8 @@ void setup() {
   attachInterrupt(ACC_INT, onMotion, RISING);       // accelerometer
 
   // start the state machine
+  node.setSleepFunction(lwSleep);
+  node.scanGuardA = 20;     // 10 ms margin each side of the receive windows, see lwSleep()
   if(!lwBegin()) {
     Serial.println("No credentials - going into input mode:");
     deviceState = IDLE;
