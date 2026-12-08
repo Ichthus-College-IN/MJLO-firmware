@@ -30,6 +30,10 @@ uint32_t displayTimout = 2500;
 
 SPIClass spiST(HSPI);
 Adafruit_ST7735 st7735 = Adafruit_ST7735(&spiST, 38, 40, 39);
+
+// the display lines are parked low while Vext is off, see main.cpp
+void displayBusPark();
+void displayBusUnpark();
 uint32_t lastDisplayUpdate = 0;
 
 double oldLat = -1, oldLng = -1, oldAlt = -1, oldHdop = -1;
@@ -71,6 +75,7 @@ class DisplayStyle {
         if(displaySuppressed) {
           return;
         }
+        displayBusUnpark();
         pinMode(TFT_BL, OUTPUT);
         digitalWrite(TFT_BL, HIGH);
         st7735.initR(INITR_MINI160x80_PLUGIN);  // initialize ST7735S chip, mini display

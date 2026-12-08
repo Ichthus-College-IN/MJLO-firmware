@@ -472,6 +472,7 @@ void VextOn() {
   pinMode(V_EXT, OUTPUT);
   digitalWrite(V_EXT, HIGH);
   vextIsOn = true;
+  displayBusUnpark();
 }
 
 void VextOff() {
@@ -479,6 +480,7 @@ void VextOff() {
   pinMode(V_EXT, OUTPUT);
   digitalWrite(V_EXT, LOW);
   vextIsOn = false;
+  displayBusPark();
 }
 
 void readDip() {
@@ -520,11 +522,31 @@ void readDip() {
                 dip1, dip2, dip3, dipInterval, dipMode, dipGnss, dipWifi);
 }
 
-// The e-ink's lines, held low through deep sleep, see prepareDeepSleep(). The
-// colour display shares them and is unpowered with Vext off: a high line would
-// feed it through its protection diodes. RST low keeps the e-ink in reset, which
-// keeps its image.
+// The colour display (powered by Vext) shares RST, DC, SCK and MOSI with the
+// e-ink. While Vext is off, a high line feeds it, and through Vext the GNSS,
+// via its protection diodes (~50 mA). So the lines are parked low whenever Vext
+// is off and the e-ink is not refreshing. RST low holds the hibernating e-ink in
+// reset, which keeps its image; GxEPD2 resets it before the next refresh anyway.
 static const uint8_t displayPins[] = { EPD_CS, TFT_CS, TFTEPD_RST, TFTEPD_DC, TFTEPD_SCK, TFTEPD_MOSI };
+
+void displayBusPark() {
+  if(vextIsOn) {
+    return;
+  }
+  spiST.end();    // releases SCK and MOSI
+  for(uint8_t pin : displayPins) {
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, LOW);
+  }
+}
+
+void displayBusUnpark() {
+  for(uint8_t pin : { EPD_CS, TFT_CS, TFTEPD_DC, TFTEPD_RST }) {
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, HIGH);
+  }
+  spiST.begin(TFTEPD_SCK, TFTEPD_MISO, TFTEPD_MOSI, TFT_CS);   // no-op if not ended
+}
 
 // Right before esp_deep_sleep_start(); setup() releases the holds. The radio's
 // SPI bus is left floating: the MicroSD module pulls it up.
@@ -983,6 +1005,7 @@ void drawEinkFooter() {
 }
 
 void display_battery() {
+  displayBusUnpark();
 
   epdDisplay.setRotation(0);
   epdDisplay.setTextColor(GxEPD_BLACK, GxEPD_WHITE);
@@ -997,12 +1020,14 @@ void display_battery() {
   while (epdDisplay.nextPage());
 
   epdDisplay.hibernate();
+  displayBusPark();
 }
 
 // a full-screen word with up to three lines of explanation, centred; used for
 // "UIT" when really off (so staff can tell it apart from a hidden device) and
 // "AAN" after powering on, until the first measurements replace it
 void display_status(const char *word, const char *line1, const char *line2, const char *line3) {
+  displayBusUnpark();
 
   const int16_t panelWidth = 122;   // the built-in font is 6 px per character at size 1
   auto centred = [&](const char *text, uint8_t size, int16_t y) {
@@ -1030,6 +1055,7 @@ void display_status(const char *word, const char *line1, const char *line2, cons
   while (epdDisplay.nextPage());
 
   epdDisplay.hibernate();
+  displayBusPark();
 }
 
 void display_value(float val, String unit, int16_t x, int16_t y) { 
@@ -1042,6 +1068,7 @@ void display_value(float val, String unit, int16_t x, int16_t y) {
 }
 
 void display_eink() {
+  displayBusUnpark();
 
   // display system time in DD-MM-YYYY HH:MM:SS using configured timezone + DST
   time_t now = time(NULL);
@@ -1129,6 +1156,7 @@ void display_eink() {
   while (epdDisplay.nextPage());
 
   epdDisplay.hibernate();
+  displayBusPark();
   Serial.println(millis());
   Serial.flush();
   delay(50);
